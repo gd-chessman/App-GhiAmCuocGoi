@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Ghi Âm Cuộc Gọi</string>
+    <string name="accessibility_label">Ghi Âm Cuộc Gọi</string>
+    <string name="accessibility_desc">Dịch vụ này phát hiện khi bạn đang gọi điện (điện thoại, Zalo, Messenger, WhatsApp…) để tự động ghi âm. Ứng dụng không đọc nội dung màn hình.</string>
+</resources>
