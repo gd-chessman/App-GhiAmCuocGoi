@@ -13,13 +13,16 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.CallLog
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.ghiam.callrecorder.App
+import com.ghiam.callrecorder.adb.AdbShell
 import com.ghiam.callrecorder.R
 import com.ghiam.callrecorder.data.RecordingRepo
 import com.ghiam.callrecorder.data.Settings
@@ -35,6 +38,11 @@ class RecordingService : Service() {
     private var isPhone = false
     private var startedAt = 0L
     private var speakerChanged = false
+    private var pendingSources: List<Int> = emptyList()
+    private var currentSource = 0
+    private var callSource = ""
+    private var callLabel = ""
+    private val handler = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -74,11 +82,41 @@ class RecordingService : Service() {
 
         if (settings.autoSpeaker) enableSpeaker()
 
-        val sources = if (settings.audioSource == Settings.AUDIO_SOURCE_AUTO) Settings.AUTO_ORDER
-        else listOf(settings.audioSource, MediaRecorder.AudioSource.MIC).distinct()
+        pendingSources = if (settings.audioSource == Settings.AUDIO_SOURCE_AUTO) Settings.AUTO_ORDER
+        else listOf(settings.audioSource, MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+            .distinct()
+        callSource = source
+        callLabel = label
+        stopAfterStart = false
 
-        for (src in sources) {
-            val f = RecordingRepo.newFile(this, source, label, startedAt)
+        // Chọn cách ghi theo cài đặt
+        val useShell = when (settings.recordMethod) {
+            Settings.METHOD_ADB -> {
+                if (!AdbShell.isPaired) {
+                    alert("Chưa ghép nối ADB không dây", "Đang ghi bằng dịch vụ trợ năng. Ghép nối trong app để dùng ADB.")
+                }
+                AdbShell.isPaired
+            }
+            Settings.METHOD_AUTO -> AdbShell.isPaired
+            else -> false
+        }
+        if (useShell) {
+            startShell(settings)
+            return
+        }
+
+        if (!tryNextSource()) {
+            alert("Không thể ghi âm", "Không nguồn âm thanh nào khả dụng trên máy này.")
+            cleanupAndStop()
+        }
+    }
+
+    /** Thử lần lượt các nguồn âm còn lại cho tới khi một nguồn bắt đầu được. */
+    private fun tryNextSource(): Boolean {
+        while (pendingSources.isNotEmpty()) {
+            val src = pendingSources.first()
+            pendingSources = pendingSources.drop(1)
+            val f = RecordingRepo.newFile(this, callSource, callLabel, startedAt)
             val r = createRecorder()
             try {
                 r.setAudioSource(src)
@@ -92,23 +130,124 @@ class RecordingService : Service() {
                 r.start()
                 recorder = r
                 file = f
+                currentSource = src
                 val srcName = Settings.sourceName(src)
                 Log.i(TAG, "Recording with $srcName -> ${f.name}")
-                RecorderState.status.value = RecorderStatus.Recording(label, startedAt, srcName)
-                goForeground(label, "Nguồn âm: $srcName")
-                return
+                RecorderState.status.value = RecorderStatus.Recording(callLabel, startedAt, srcName)
+                goForeground(callLabel, "Nguồn âm: $srcName")
+                // Chỉ tự kiểm tra im lặng khi để "Tự động"; chọn nguồn cụ thể thì giữ nguyên bản ghi
+                if (Settings(this).audioSource == Settings.AUDIO_SOURCE_AUTO) startSilenceWatch()
+                return true
             } catch (e: Exception) {
                 Log.w(TAG, "Source ${Settings.sourceName(src)} failed: $e")
                 runCatching { r.release() }
                 f.delete()
             }
         }
+        return false
+    }
 
-        alert("Không thể ghi âm", "Không nguồn âm thanh nào khả dụng trên máy này.")
-        cleanupAndStop()
+    // ---------- Phát hiện bị hệ thống tắt tiếng ----------
+    // Khi không được phép ghi đồng thời với cuộc gọi, Android vẫn cho MediaRecorder chạy
+    // nhưng chỉ nhận toàn số 0. Micro thật luôn có tiếng ồn nền > 0.
+
+    private var silentChecks = 0
+
+    private val silenceCheck = object : Runnable {
+        override fun run() {
+            val r = recorder ?: return
+            val amp = runCatching { r.maxAmplitude }.getOrDefault(0)
+            if (amp > 0) {
+                Log.i(TAG, "Audio OK on ${Settings.sourceName(currentSource)} (amp=$amp)")
+                return
+            }
+            if (++silentChecks < SILENCE_CHECKS) {
+                handler.postDelayed(this, SILENCE_INTERVAL_MS)
+                return
+            }
+            Log.w(TAG, "Source ${Settings.sourceName(currentSource)} is silenced by the system")
+            discardCurrent()
+            if (!tryNextSource()) {
+                alert(
+                    "Máy này chặn ghi âm khi đang gọi",
+                    "Mọi nguồn âm đều bị tắt tiếng. Vào Cài đặt → Cách ghi âm → chọn \"ADB không dây\".",
+                )
+                cleanupAndStop()
+            }
+        }
+    }
+
+    private fun startSilenceWatch() {
+        silentChecks = 0
+        handler.removeCallbacks(silenceCheck)
+        runCatching { recorder?.maxAmplitude } // lần gọi đầu luôn trả 0
+        handler.postDelayed(silenceCheck, SILENCE_INTERVAL_MS)
+    }
+
+    private fun discardCurrent() {
+        val r = recorder ?: return
+        recorder = null
+        runCatching { r.stop() }
+        runCatching { r.release() }
+        file?.delete()
+        file = null
+    }
+
+    // ---------- Ghi qua ADB không dây (quyền shell) ----------
+
+    private var shell: ShellRecorderClient? = null
+    private var shellStarting = false
+    private var stopAfterStart = false
+
+    private fun startShell(settings: Settings) {
+        val f = RecordingRepo.newFile(this, callSource, callLabel, startedAt)
+        val sources = if (settings.audioSource == Settings.AUDIO_SOURCE_AUTO) Settings.SHELL_AUTO_ORDER
+        else listOf(settings.audioSource, MediaRecorder.AudioSource.MIC).distinct()
+        shellStarting = true
+        val ctx = applicationContext
+        thread(name = "shell-start") {
+            val result = runCatching { ShellRecorderClient.start(ctx, f, sources) }
+            handler.post {
+                shellStarting = false
+                result.onSuccess { c ->
+                    shell = c
+                    file = f
+                    Log.i(TAG, "Shell recording with ${c.sourceName} -> ${f.name}")
+                    RecorderState.status.value = RecorderStatus.Recording(callLabel, startedAt, c.sourceName)
+                    goForeground(callLabel, "Nguồn âm: ${c.sourceName}")
+                    if (stopAfterStart) finish()
+                }.onFailure { e ->
+                    Log.w(TAG, "Shell recorder failed: ${e.message}")
+                    f.delete()
+                    // Quay về cách ghi thường
+                    if (stopAfterStart || !tryNextSource()) {
+                        alert("Không thể ghi âm", "Lỗi kết nối ghi âm: ${e.message}")
+                        cleanupAndStop()
+                    }
+                }
+            }
+        }
     }
 
     private fun finish() {
+        if (shellStarting) {
+            stopAfterStart = true
+            return
+        }
+        shell?.let { c ->
+            shell = null
+            val f = file
+            file = null
+            thread(name = "shell-stop") {
+                c.stop()
+                handler.post {
+                    if (f != null && f.exists()) postProcess(f)
+                    cleanupAndStop()
+                }
+            }
+            return
+        }
+        handler.removeCallbacks(silenceCheck)
         val r = recorder
         val f = file
         recorder = null
@@ -150,6 +289,7 @@ class RecordingService : Service() {
     }
 
     override fun onDestroy() {
+        shell?.let { c -> shell = null; thread { c.stop() } }
         if (recorder != null) finish()
         super.onDestroy()
     }
@@ -232,6 +372,8 @@ class RecordingService : Service() {
     companion object {
         private const val TAG = "RecordingService"
         private const val NOTIF_ID = 1001
+        private const val SILENCE_CHECKS = 5
+        private const val SILENCE_INTERVAL_MS = 500L
         private const val ALERT_ID = 1002
         private const val ACTION_START = "start"
         private const val ACTION_STOP = "stop"

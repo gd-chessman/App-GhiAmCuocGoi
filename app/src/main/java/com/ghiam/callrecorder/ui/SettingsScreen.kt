@@ -50,6 +50,11 @@ import androidx.compose.ui.unit.dp
 import com.ghiam.callrecorder.R
 import com.ghiam.callrecorder.data.RecordingRepo
 import com.ghiam.callrecorder.data.Settings
+import com.ghiam.callrecorder.adb.AdbShell
+import com.ghiam.callrecorder.adb.AdbState
+import com.ghiam.callrecorder.adb.PairingService
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.runtime.collectAsState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -58,6 +63,8 @@ import kotlinx.coroutines.withContext
 fun SettingsScreen() {
     val ctx = LocalContext.current
     val s = remember { Settings(ctx) }
+    var method by remember { mutableIntStateOf(s.recordMethod) }
+    val adbState by AdbShell.state.collectAsState()
     var manual by remember { mutableStateOf(s.manualMode) }
     var overlay by remember { mutableStateOf(s.showOverlay) }
     var phone by remember { mutableStateOf(s.recordPhoneCalls) }
@@ -83,6 +90,65 @@ fun SettingsScreen() {
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(start = 4.dp, top = 16.dp),
         )
+
+        SectionCard("Cách ghi âm") {
+            listOf(
+                Triple(Settings.METHOD_ACCESSIBILITY, "Dịch vụ trợ năng (mặc định)",
+                    "Không cần chế độ nhà phát triển. Một số máy (vd. Xiaomi) có thể chặn tiếng khi đang gọi."),
+                Triple(Settings.METHOD_ADB, "ADB không dây",
+                    "Ghi được cả hai bên trên hầu hết máy Android 11+. Cần Tuỳ chọn nhà phát triển + ghép nối một lần."),
+                Triple(Settings.METHOD_AUTO, "Tự động",
+                    "Dùng ADB không dây khi đã ghép nối, nếu không thì dùng dịch vụ trợ năng."),
+            ).forEach { (value, title, desc) ->
+                Row(
+                    Modifier.fillMaxWidth()
+                        .selectable(selected = method == value, role = Role.RadioButton) {
+                            method = value; s.recordMethod = value
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = method == value, onClick = null)
+                    Spacer(Modifier.width(14.dp))
+                    Column {
+                        Text(title, fontWeight = FontWeight.SemiBold)
+                        Text(desc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            if (method != Settings.METHOD_ACCESSIBILITY) {
+                RowDivider()
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconTile(
+                        painterResource(R.drawable.ic_tune),
+                        tint = if (adbState == AdbState.READY) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("ADB không dây", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            when (adbState) {
+                                AdbState.READY -> "Đã ghép nối ✓ – tự kết nối khi có cuộc gọi"
+                                AdbState.CONNECTING -> "Đang kết nối…"
+                                AdbState.DEBUG_OFF -> "Gỡ lỗi không dây đang tắt (cần Wi‑Fi)"
+                                AdbState.NEED_PAIRING -> "Chưa ghép nối"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    when (adbState) {
+                        AdbState.NEED_PAIRING -> FilledTonalButton(onClick = { PairingService.begin(ctx) }) { Text("Ghép nối") }
+                        AdbState.DEBUG_OFF -> FilledTonalButton(onClick = { PairingService.openWirelessDebugging(ctx) }) { Text("Bật") }
+                        else -> {}
+                    }
+                }
+            }
+        }
 
         SectionCard("Chế độ ghi") {
             Row(

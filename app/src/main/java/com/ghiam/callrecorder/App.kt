@@ -7,6 +7,9 @@ import android.app.NotificationManager
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Conscrypt cho TLS của ADB không dây
+        java.security.Security.insertProviderAt(org.conscrypt.Conscrypt.newProvider(), 1)
+        com.ghiam.callrecorder.adb.AdbShell.init(this)
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CH_RECORDING, "Đang ghi âm", NotificationManager.IMPORTANCE_LOW)

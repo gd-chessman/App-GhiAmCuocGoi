@@ -42,14 +42,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import com.ghiam.callrecorder.service.CallDetectorService
+import com.ghiam.callrecorder.adb.AdbShell
+import com.ghiam.callrecorder.adb.AdbState
+import com.ghiam.callrecorder.adb.PairingService
 
 data class SetupState(
     val missingPermissions: List<String>,
     val accessibilityOn: Boolean,
     val batteryUnrestricted: Boolean,
+    val adb: AdbState,
+    val method: Int,
 ) {
-    val ready get() = missingPermissions.isEmpty() && accessibilityOn
+    /** Chỉ cần ghép nối ADB khi người dùng chọn cách ghi "ADB không dây". */
+    val shizukuRequired get() = method == com.ghiam.callrecorder.data.Settings.METHOD_ADB
+    val shizukuOk get() = adb == AdbState.READY || adb == AdbState.CONNECTING || !shizukuRequired
+    val ready get() = missingPermissions.isEmpty() && accessibilityOn && shizukuOk
     val complete get() = ready && batteryUnrestricted
 }
 
@@ -68,6 +79,8 @@ fun readSetup(ctx: Context) = SetupState(
     accessibilityOn = isAccessibilityOn(ctx),
     batteryUnrestricted = ctx.getSystemService(PowerManager::class.java)
         .isIgnoringBatteryOptimizations(ctx.packageName),
+    adb = AdbShell.state.value,
+    method = com.ghiam.callrecorder.data.Settings(ctx).recordMethod,
 )
 
 fun isAccessibilityOn(ctx: Context): Boolean {
@@ -91,9 +104,15 @@ fun SetupCard(state: SetupState, onChanged: () -> Unit) {
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { onChanged() }
-    val done = listOf(
-        state.missingPermissions.isEmpty(), state.accessibilityOn, state.batteryUnrestricted,
-    ).count { it }
+    val adbState by AdbShell.state.collectAsState()
+    LaunchedEffect(adbState) { if (adbState != state.adb) onChanged() }
+    val checks = buildList {
+        add(state.missingPermissions.isEmpty()); add(state.accessibilityOn)
+        if (state.shizukuRequired) add(state.shizukuOk)
+        add(state.batteryUnrestricted)
+    }
+    val done = checks.count { it }
+    val total = checks.size
 
     Card(
         shape = RoundedCornerShape(24.dp),
@@ -111,14 +130,14 @@ fun SetupCard(state: SetupState, onChanged: () -> Unit) {
                     )
                 }
                 Text(
-                    "$done/3",
+                    "$done/$total",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
             LinearProgressIndicator(
-                progress = { done / 3f },
+                progress = { done / total.toFloat() },
                 modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
                 trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
                 drawStopIndicator = {},
@@ -147,8 +166,32 @@ fun SetupCard(state: SetupState, onChanged: () -> Unit) {
                 secondary = if (Build.VERSION.SDK_INT >= 33)
                     "Bị mờ? Cho phép cài đặt bị hạn chế (menu ⋮)" to { openAppDetails(ctx) } else null,
             )
+            if (state.shizukuRequired) {
+                val (desc, action, onClick) = when (state.adb) {
+                    AdbState.NEED_PAIRING -> Triple(
+                        "Android 13+ chặn ghi âm khi đang gọi. Ghép nối một lần để mở khoá:\n" +
+                            "Gỡ lỗi không dây → Bật → \"Ghép nối thiết bị bằng mã ghép nối\" → " +
+                            "nhập mã 6 số vào thông báo của app.",
+                        "Ghép nối", { PairingService.begin(ctx) },
+                    )
+                    AdbState.DEBUG_OFF -> Triple(
+                        "Gỡ lỗi không dây đang tắt (cần kết nối Wi‑Fi). Bật lại để app ghi âm được.",
+                        "Bật", { PairingService.openWirelessDebugging(ctx) },
+                    )
+                    AdbState.CONNECTING -> Triple("Đang kết nối…", "", {})
+                    AdbState.READY -> Triple("", "", {})
+                }
+                Step(
+                    number = 3,
+                    done = state.shizukuOk,
+                    title = "Mở khoá ghi âm khi đang gọi",
+                    desc = desc,
+                    action = action,
+                    onClick = onClick,
+                )
+            }
             Step(
-                number = 3,
+                number = if (state.shizukuRequired) 4 else 3,
                 done = state.batteryUnrestricted,
                 title = "Bỏ tối ưu pin",
                 desc = "Tránh hệ thống tự tắt dịch vụ khi chạy nền",

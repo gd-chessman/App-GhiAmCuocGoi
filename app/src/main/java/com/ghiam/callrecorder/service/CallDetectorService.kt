@@ -64,6 +64,8 @@ class CallDetectorService : AccessibilityService() {
         ignored = CallApps.ignoredPackages(this)
         overlay = RecordOverlay(this, ::onOverlayClick)
         RecorderState.detectorConnected.value = true
+        // Kết nối sẵn ADB không dây (tự bật lại sau khi khởi động máy)
+        com.ghiam.callrecorder.adb.AdbShell.refreshAsync()
         // Cập nhật nút nổi theo trạng thái ghi
         scope.launch {
             RecorderState.status.collectLatest { st ->
@@ -129,7 +131,10 @@ class CallDetectorService : AccessibilityService() {
     }
 
     private fun onCallStarted(mode: Int) {
-        val isPhone = isCellularCallActive() ?: (mode == AudioManager.MODE_IN_CALL)
+        // MODE_IN_COMMUNICATION luôn là VoIP. Không dựa vào TelephonyManager vì các app
+        // như Messenger đăng ký ConnectionService khiến callState cũng báo OFFHOOK.
+        val isPhone = (mode == AudioManager.MODE_IN_CALL || mode == MODE_CALL_REDIRECT) &&
+            isCellularCallActive() != false
         Log.i(TAG, "Call started: mode=$mode phone=$isPhone fg=$lastForegroundPkg callApp=$lastCallAppPkg")
 
         val call = if (isPhone) {
